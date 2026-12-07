@@ -80,8 +80,8 @@ P5 功能对内存的影响（同一进程，单独运行）：启动 2.3 MB；�
 ## 5. 已知限制与后续事项
 
 - 没有真窗口常驻内存数据：本机无 DISPLAY，界面进程只测到离屏截图峰值（rss 14.5 MB），不等于常驻内存。
-- 仓库为私有时，`install.sh`、scoop、应用内更新的匿名下载均返回 404；`install.sh` 失败时已提示可能原因（含私有仓库与 `LANMSG_BASE_URL`），应用内更新检查失败时提示“仓库可能为私有或离线”。
-- 发布流水线的 `ubuntu:20.04` 容器已过标准支持期，apt 归档可用性与 glibc 基线（切 22.04 会抬高）需在首个正式发布前复核。
+- （仓库已于 2026-11-26 转为公开，此条已不适用，保留作历史记录。）仓库为私有时，`install.sh`、scoop、应用内更新的匿名下载均返回 404；`install.sh` 失败时已提示可能原因（含私有仓库与 `LANMSG_BASE_URL`），应用内更新检查失败时提示“仓库可能为私有或离线”。
+- 发布流水线的 `ubuntu:20.04` 容器已过标准支持期，apt 归档可用性与 glibc 基线（切 22.04 会抬高）需在首个正式发布前复核（2026-12-07 复查：focal 的 apt 源仍可用，v0.1.0 与 v0.1.1 的构建都成功，继续观察即可）。
 - Android 不做应用内静默安装：发现新版本只通知并引导到发布页下载。
 - 更早登记的后续低项：`undo_recall`、`bundle_sent` 先置位、复合游标、`ImageViewer` 并发、GUI 自己提权成功后不通知 daemon（非中英文 Windows 上新连接会再见防火墙横幅）、TalkBack 语义、`LANMSG_BASE_URL` 语义。
 
@@ -109,7 +109,7 @@ P5 功能对内存的影响（同一进程，单独运行）：启动 2.3 MB；�
 **发现的缺陷与处理**
 
 - **A（影响发布）——Windows 安装器漏发。** 首次发布缺少 `lanmsg-windows-{x64,arm64}-setup.exe`：`wind-packer` 默认把安装器命名为 `<output_name>-<version>.exe`（带版本号），而发布资产、scoop 与应用内更新都约定不带版本号的名字；`actions/upload-artifact` 的 `if-no-files-found: error` 只在**所有**路径都缺失时才报错，zip 在就静默通过，所以 Windows job 与发布 job 都是绿的。此前 `check-packaging.sh` 只校验了清单里的 `output_name`，从未校验打包器**实际产出**的文件名。修复：`build-dist.ps1` 给 `wind-packer build` 显式传 `--output` 并立即检查产物存在；Windows job 上传前逐个核对；新增 `scripts/check-release-assets.sh` 与 `assets` job（dry-run 里也会跑，因为 Publish 在 dry-run 时被跳过，守卫不能只在第一次真发布时才执行）；`check-packaging.sh` 校验清单与 `release.yml` 文件头一致，并正反测试该脚本确实能抓出缺失。修复分支先在 Windows runner 上 dry-run 验证，再下载 artifact 实测文件名与 PE 头。
-- **B（体验）——`install.sh --prefix` 试装会启用真实 systemd 服务。** 其实脚本早就有 `LANMSG_NO_SYSTEMD=1` 开关，只是 `--help` 没提；已补上。仍遗留：设了该开关时脚本依然会把 unit 文件写进 `~/.config/systemd/user/`（不启用）。
+- **B（体验）——`install.sh --prefix` 试装会启用真实 systemd 服务。** 其实脚本早就有 `LANMSG_NO_SYSTEMD=1` 开关，只是 `--help` 没提；已补上。该开关只跳过启用与启动，脚本仍会把 unit 文件写进 `~/.config/systemd/user/`（不启用）。2026-12-07 复查后认定这是设计而不是缺陷：文件是惰性的，`test-install.sh` 靠它断言 unit 内容，`uninstall.sh` 会清除（见第 12 节）。
 - **C（小）——`lanmsg-cli` 与 `lanmsgd` 不认 `--version`。** 已加（取自单一版本源），并有测试。
 - ARM64 安装器被 `file` 识别为 x86-64 是**有意的**：wind-installer 只发布 x64 的 stub，ARM64 Windows 通过仿真运行它，安装进去的文件是真正的 ARM64 构建（`build-dist.ps1` 里有注释说明）。
 
@@ -140,7 +140,7 @@ P5 功能对内存的影响（同一进程，单独运行）：启动 2.3 MB；�
 - **独立安全审阅通过**（无 blocker/应修）：任何路径下文件库密钥都不会丢，也不存在“标记为 os 但系统库里没有密钥”的状态；审阅提出的低项 3（辅助线程失败不应永久写 file 标记）已采纳并补测试，另两个极窄的并发窗口（超时后进程仍在运行时另一个进程恰好在钥匙环解锁后做首次选定可能各自产生一份身份；被放弃的辅助线程很久之后才完成的写入可能留下旧值）记录在 `select_backend` 的文档注释里，数据不会被销毁。
 - **真机验证**（同一台调试机、同一锁定的 gnome-keyring、全新数据目录；二进制是在 `ubuntu:22.04` 兼容的构建镜像里编译的无头版，需要 GLIBC 2.34）：修复前 12 秒以上没有 `lanmsgd started`；修复后 **8.1 秒**出现该日志并带一句可读的告警（`system keystore did not answer … is the keyring locked?; using the file keystore for this run and retrying on the next start`），IPC 可用，身份创建 67 ms 且密钥落在文件库，**后端标记文件不存在**，SIGTERM 后 **54 ms** 退出（修复前收到信号却不退出）。对照：无 D-Bus（后端明确不可用）时仍 56 ms 启动并写 `file` 标记，与修复前一致。
 - **没有验证到**：钥匙环被解锁后下次启动把文件库密钥迁移进系统库（只有单测覆盖，因为不能替用户解锁真实钥匙环）；用户在桌面上看到解锁弹窗并输入密码的完整交互。
-- **另一个相关的小问题仍未处理**：`lanmsg` 界面会在检查 X 连接**之前**就拉起 `lanmsgd`，连不上显示时会留下一个用默认数据目录运行的孤儿 daemon。
+- **另一个相关的小问题（2026-12-07 前已修复，见第 12 节）**：`lanmsg` 界面会在检查 X 连接**之前**就拉起 `lanmsgd`，连不上显示时会留下一个用默认数据目录运行的孤儿 daemon。
 
 **过程中的一次越界副作用**：用 `--prefix` 试装 `install.sh` 时，脚本在真实用户会话里启用并启动了 systemd 用户服务，并创建了默认数据目录 `~/.local/share/lanmsg`（确认是 02:13 新建、此前不存在，无既有数据）；已用发布的 `uninstall.sh` 卸载服务并删除该目录。之后的安装验证都在隔离的 `HOME`/`XDG_*` 下带 `LANMSG_NO_SYSTEMD=1` 进行，并核对用户环境未被触碰。
 
@@ -167,7 +167,7 @@ v0.1.0 发布并修复钥匙环缺陷后，`main` 的 CI 连续出现偶发失�
 - **检查**：对真实 GitHub Release，`update check` 报告 `new version available: v0.1.1`，显示的是更正后的说明；渠道识别为 `Manual`。
 - **下载与校验**：经 IPC 发 `DownloadUpdate{asset:"install.sh"}`，收到进度事件与 `UpdateDownloadFinished ok=true`，文件落在 `data/updates/`，SHA-256 与发布清单一致、字节与发布的 `install.sh` 相同、无 `.part` 残留。
 - **fail-closed（用本地假 Release 服务器，`LANMSG_UPDATE_URL` 指向 127.0.0.1）**：资产内容与 `SHA256SUMS` 不符 → 拒绝（`checksum mismatch`），不留文件；`SHA256SUMS` 里没有该资产 → 拒绝（`has no entry for install.sh`），不留文件；资产名 `../evil.sh` → `InvalidArgument`，目录外无文件。T23a 安全审阅时这几条只靠代码阅读与单测确认过，现在在发布出来的二进制上端到端验证了。
-- 小问题：`update check` 的 `published` 字段输出的是毫秒时间戳而不是可读日期。
+- 小问题：`update check` 的 `published` 字段输出的是毫秒时间戳而不是可读日期（已修复，见第 12 节）。
 
 **仍未验证**：各渠道的“安装”动作本身（Windows 安装器静默安装、scoop 版弹命令行窗口、Linux 执行 `install.sh`、macOS dmg）；Windows 安装器与 scoop 的真机安装、macOS dmg、Windows/macOS 上的桌面 GUI；真机 Android；NAT 后手机往电脑发文件。
 

@@ -23,7 +23,6 @@
 - macOS：打开 `lanmsg-macos-universal.dmg`（未签名，首次打开需在“系统设置 → 隐私与安全性”中放行）
 - Android：安装 `lanmsg-android.apk`
 
-仓库保持私有期间匿名无法下载发布资产，上述方式需要公开后才能使用。
 
 ### 构建
 
