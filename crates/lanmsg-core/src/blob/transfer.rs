@@ -1138,7 +1138,7 @@ fn solicit_wants(
 }
 
 /// Windows 保留设备名（不区分大小写，且带扩展名也保留）。
-fn is_windows_reserved(stem: &str) -> bool {
+pub(crate) fn is_windows_reserved(stem: &str) -> bool {
     let up = stem.to_ascii_uppercase();
     matches!(up.as_str(), "CON" | "PRN" | "AUX" | "NUL")
         || ((up.starts_with("COM") || up.starts_with("LPT"))

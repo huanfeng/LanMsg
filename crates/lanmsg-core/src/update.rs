@@ -558,6 +558,19 @@ fn validate_asset_name(asset: &str) -> Result<(), CoreError> {
             "invalid asset name: {asset:?}"
         )));
     }
+    // Windows 上的特殊写法：`name:stream` 是备用数据流，末尾的点和空格会被系统静默去掉，
+    // CON、NUL、COM1 这类保留设备名（带扩展名也保留）不能当文件名。名字必须与 Release 里的资产名逐字一致，
+    // 所以这里只拒绝、不改写。
+    let stem = asset.split('.').next().unwrap_or("").trim_end();
+    if asset.contains([':', '*', '?', '"', '<', '>', '|'])
+        || asset.chars().any(char::is_control)
+        || asset.ends_with(['.', ' '])
+        || crate::blob::transfer::is_windows_reserved(stem)
+    {
+        return Err(CoreError::InvalidArgument(format!(
+            "invalid asset name: {asset:?}"
+        )));
+    }
     Ok(())
 }
 
@@ -569,6 +582,8 @@ fn parse_sha256sums(text: &str, name: &str) -> Option<String> {
         let (Some(hash), Some(fname)) = (it.next(), it.next()) else {
             continue;
         };
+        // `sha256sum -b`（二进制模式）会在文件名前加 `*`；只剥这一个标记，文件名仍须逐字匹配。
+        let fname = fname.strip_prefix('*').unwrap_or(fname);
         if fname == name && hash.len() == 64 && hash.chars().all(|c| c.is_ascii_hexdigit()) {
             return Some(hash.to_ascii_lowercase());
         }
@@ -755,10 +770,8 @@ mod tests {
 
     #[test]
     fn sha256sums_rejects_non_hex_and_short_hashes() {
-        let text = "nothex!!  a.zip\ndeadbeef  b.zip\n";
         assert_eq!(parse_sha256sums("nothex!!  a.zip\n", "a.zip"), None);
         assert_eq!(parse_sha256sums("deadbeef  b.zip\n", "b.zip"), None);
-        let _ = text;
     }
 
     #[test]
@@ -770,11 +783,67 @@ mod tests {
     }
 
     #[test]
+    fn sha256sums_accepts_the_binary_mode_marker_but_only_one() {
+        let h = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        // `sha256sum -b` 的格式：`<hash> *<文件名>`。
+        assert_eq!(
+            parse_sha256sums(&format!("{h} *a.zip\n"), "a.zip").as_deref(),
+            Some(h)
+        );
+        // 文本模式（两个空格）仍然可用。
+        assert_eq!(
+            parse_sha256sums(&format!("{h}  a.zip\n"), "a.zip").as_deref(),
+            Some(h)
+        );
+        // 只剥一个标记；文件名仍须逐字匹配，其它文件的条目不会被误用。
+        assert_eq!(parse_sha256sums(&format!("{h} **a.zip\n"), "a.zip"), None);
+        assert_eq!(parse_sha256sums(&format!("{h} *b.zip\n"), "a.zip"), None);
+    }
+
+    #[test]
     fn asset_name_validation_rejects_unsafe_names() {
         for bad in ["", ".", "..", "a/b", "a\\b", "../x", "a\0b"] {
             assert!(validate_asset_name(bad).is_err(), "{bad:?}");
         }
         assert!(validate_asset_name("lanmsg-windows-x64.zip").is_ok());
+    }
+
+    #[test]
+    fn asset_name_validation_rejects_windows_specific_forms() {
+        // 备用数据流、Windows 禁用字符、末尾的点和空格、保留设备名（带扩展名也保留，不分大小写）。
+        for bad in [
+            "a:b",
+            "a.exe:stream",
+            "a*b",
+            "a?b",
+            "a\"b",
+            "a<b",
+            "a>b",
+            "a|b",
+            "a\nb",
+            "name.",
+            "name ",
+            "CON",
+            "con.txt",
+            "NUL.zip",
+            "Aux",
+            "COM1",
+            "lpt9.bin",
+        ] {
+            assert!(validate_asset_name(bad).is_err(), "{bad:?}");
+        }
+        // 不能误伤正常名字：只是以保留名开头、或数字超出 1-9 的不算保留名。
+        for ok in [
+            "lanmsg-android.apk",
+            "lanmsgd-linux-x86_64-musl.tar.gz",
+            "SHA256SUMS",
+            "install.sh",
+            "console.log",
+            "COM10.txt",
+            "contents.zip",
+        ] {
+            assert!(validate_asset_name(ok).is_ok(), "{ok:?}");
+        }
     }
 
     #[test]
