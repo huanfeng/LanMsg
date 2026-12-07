@@ -26,6 +26,9 @@ uniffi = { version = "0.28", features = ["tokio"] }
 tokio = { version = "1", features = ["full"] }
 thiserror = "2"
 tracing = "0.1"
+
+# 只有 Android 目标会编译 android_log 模块（core 日志写入 logcat）；宿主平台声明它会触发“未使用依赖”警告。
+[target.'cfg(target_os = "android")'.dependencies]
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry"] }
 
 [dev-dependencies]

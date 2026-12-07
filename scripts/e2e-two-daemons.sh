@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
 # P1 阶段 e2e：同一台机器上两个 lanmsgd 经 TCP 互连并收发文字消息。
 # 用法：bash scripts/e2e-two-daemons.sh
+# 环境变量：PORT_A / PORT_B 覆盖两个 lanmsgd 的监听端口（默认 53330 / 53331；端口被占用时用）。
 # 末行输出 E2E OK 表示通过。
 set -euo pipefail
 
 ROOT="$(mktemp -d /tmp/lanmsg-e2e.XXXXXX)"
 DIR_A="$ROOT/a"
 DIR_B="$ROOT/b"
-PORT_A=53330
-PORT_B=53331
+PORT_A="${PORT_A:-53330}"
+PORT_B="${PORT_B:-53331}"
 
 REPO="${REPO:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 # shellcheck source=lib/e2e-bins.sh
