@@ -392,6 +392,9 @@ pub struct Model {
     pub update_channel: InstallChannel,
     /// 下载已受理、尚未收到结束事件（按钮禁用）。
     pub update_downloading: bool,
+    /// 本界面请求下载的资产名。结束事件只有在“本界面正在下载且资产名一致”时才会触发安装动作：
+    /// 事件是广播给所有已连接客户端的，不能因为别的客户端下载了某个资产就替用户运行安装器并退出。
+    pub update_requested_asset: Option<String>,
     /// 下载进度 (done, total)；结束事件到达时清除。
     pub update_progress: Option<(u64, u64)>,
     /// 最近一次检查或下载失败（界面据此显示失败说明）。
@@ -482,6 +485,7 @@ impl Model {
             update_checked: false,
             update_channel: InstallChannel::Manual,
             update_downloading: false,
+            update_requested_asset: None,
             update_progress: None,
             update_failed: false,
             update_release_url: String::new(),
@@ -590,6 +594,7 @@ impl Model {
                         }
                         ReplyTag::UpdateDownload => {
                             self.update_downloading = false;
+                            self.update_requested_asset = None;
                             self.update_progress = None;
                             self.update_failed = true;
                         }
@@ -633,6 +638,7 @@ impl Model {
         // 更新检查/下载的回复在断线后不会再来，不复位会让设置页按钮永久禁用。
         self.update_checking = false;
         self.update_downloading = false;
+        self.update_requested_asset = None;
         self.update_progress = None;
     }
 
@@ -989,6 +995,7 @@ impl Model {
             (ReplyTag::UpdateDownload, _) => {
                 // 受理失败（资产不存在 / 已有下载在跑等）：复位下载状态并提示。
                 self.update_downloading = false;
+                self.update_requested_asset = None;
                 self.update_progress = None;
                 self.update_failed = true;
                 self.toast = Some(strings::UPDATE_FAILED.to_string());
@@ -1125,7 +1132,16 @@ impl Model {
             Event::UpdateDownloadFinished {
                 ok, path, asset, ..
             } => {
+                // 不是本界面发起的下载（别的 IPC 客户端触发，或资产不是本界面请求的那个）：
+                // 既不执行安装动作，也不动本界面自己的下载状态。core 同一时刻只允许一个下载，
+                // 所以这不会和本界面正在进行的下载混淆。
+                let ours = self.update_downloading
+                    && self.update_requested_asset.as_deref() == Some(asset.as_str());
+                if !ours {
+                    return Vec::new();
+                }
                 self.update_downloading = false;
+                self.update_requested_asset = None;
                 self.update_progress = None;
                 if !ok {
                     self.update_failed = true;
@@ -1133,7 +1149,6 @@ impl Model {
                     return Vec::new();
                 }
                 // 失败信息不使用：失败走上面的 toast；成功按渠道自动执行安装动作。
-                let _ = &asset;
                 match self.update.as_ref() {
                     Some(info) => {
                         let channel = self.update_channel;
@@ -1684,6 +1699,7 @@ impl Model {
             return Vec::new();
         };
         self.update_downloading = true;
+        self.update_requested_asset = Some(name.clone());
         self.update_progress = None;
         self.update_failed = false;
         vec![Effect::Call(
@@ -4754,6 +4770,7 @@ mod tests {
         m.update = Some(update_info("1.1.0"));
         m.update_channel = InstallChannel::WindowsInstaller;
         m.update_downloading = true;
+        m.update_requested_asset = Some("LanMsg-1.1.0.exe".into());
         // 进度事件更新进度
         m.apply(UiMsg::Event(Event::UpdateDownloadProgress {
             asset: "LanMsg-1.1.0.exe".into(),
@@ -4779,6 +4796,7 @@ mod tests {
         )));
         // 失败：置失败标志并提示
         m.update_downloading = true;
+        m.update_requested_asset = Some("LanMsg-1.1.0.exe".into());
         let fx = m.apply(UiMsg::Event(Event::UpdateDownloadFinished {
             asset: "LanMsg-1.1.0.exe".into(),
             ok: false,
@@ -4788,6 +4806,75 @@ mod tests {
         assert!(m.update_failed);
         assert!(m.toast.is_some());
         assert!(fx.is_empty());
+    }
+
+    fn finished(asset: &str) -> UiMsg {
+        UiMsg::Event(Event::UpdateDownloadFinished {
+            asset: asset.into(),
+            ok: true,
+            path: Some(format!("/d/updates/{asset}")),
+            error: None,
+        })
+    }
+
+    #[test]
+    fn update_finished_from_a_download_this_ui_did_not_start_is_ignored() {
+        // 事件广播给所有已连接客户端：别的客户端（比如脚本）触发了一次下载，
+        // 本界面没在下载，就不能替用户运行安装器并退出。
+        let mut m = Model::new();
+        m.update = Some(update_info("1.1.0"));
+        m.update_channel = InstallChannel::WindowsInstaller;
+        assert!(!m.update_downloading);
+        let fx = m.apply(finished("LanMsg-1.1.0.exe"));
+        assert!(
+            fx.is_empty(),
+            "no install effect for a foreign download: {fx:?}"
+        );
+        assert!(!m.update_failed);
+        assert!(m.toast.is_none());
+    }
+
+    #[test]
+    fn update_finished_for_a_different_asset_is_ignored_and_keeps_our_download_state() {
+        // 本界面正在下载 A，收到的结束事件是 B：忽略，并且不能把本界面进行中的状态复位。
+        let mut m = Model::new();
+        m.update = Some(update_info("1.1.0"));
+        m.update_channel = InstallChannel::WindowsInstaller;
+        m.update_downloading = true;
+        m.update_requested_asset = Some("LanMsg-1.1.0.exe".into());
+        m.update_progress = Some((10, 100));
+        let fx = m.apply(finished("install.sh"));
+        assert!(fx.is_empty(), "{fx:?}");
+        assert!(m.update_downloading, "our own download is still in flight");
+        assert_eq!(m.update_progress, Some((10, 100)));
+        assert_eq!(
+            m.update_requested_asset.as_deref(),
+            Some("LanMsg-1.1.0.exe")
+        );
+        // 之后自己的结束事件到达，照常触发安装。
+        let fx = m.apply(finished("LanMsg-1.1.0.exe"));
+        assert!(fx.iter().any(|e| matches!(e, Effect::RunInstall { .. })));
+        assert!(!m.update_downloading);
+        assert!(m.update_requested_asset.is_none());
+    }
+
+    #[test]
+    fn update_install_records_the_requested_asset() {
+        // 真实流程：点“下载并安装”会记下请求的资产名，结束事件据此判定是不是自己的。
+        let mut m = Model::new();
+        m.update = Some(update_info("1.1.0"));
+        m.update_channel = InstallChannel::WindowsInstaller;
+        let fx = m.update_install();
+        assert!(fx.iter().any(|e| matches!(
+            e,
+            Effect::Call(Request::DownloadUpdate { asset }, _) if asset == "LanMsg-1.1.0.exe"
+        )));
+        assert_eq!(
+            m.update_requested_asset.as_deref(),
+            Some("LanMsg-1.1.0.exe")
+        );
+        let fx = m.apply(finished("LanMsg-1.1.0.exe"));
+        assert!(fx.iter().any(|e| matches!(e, Effect::RunInstall { .. })));
     }
 
     #[test]
