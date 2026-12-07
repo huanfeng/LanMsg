@@ -182,6 +182,25 @@ enum Verdict {
     Ask,
 }
 
+/// 由对端记录与来源 IP 得出判定：读记录失败 → 拒绝；已屏蔽 → 拒绝；
+/// 已信任且来源 IP 与记录一致 → 自动接受；其余询问用户。
+fn verdict_for(row: Result<Option<LsPeerRow>, ()>, ip: IpAddr) -> Verdict {
+    match row {
+        Err(()) => Verdict::Reject,
+        Ok(Some(r)) if r.blocked => Verdict::Reject,
+        Ok(Some(r))
+            if r.trusted
+                && r.last_addr
+                    .as_deref()
+                    .and_then(|a| a.parse::<IpAddr>().ok())
+                    == Some(ip) =>
+        {
+            Verdict::Auto
+        }
+        _ => Verdict::Ask,
+    }
+}
+
 impl LocalSendBridge {
     /// 启动 LocalSend 服务与事件循环。
     pub(crate) async fn start(deps: LsDeps, cfg: LsConfig) -> Result<LocalSendBridge, CoreError> {
@@ -483,7 +502,9 @@ impl BridgeInner {
                 .find(|(fp, s)| s.online && ConvId::localsend(fp) == *conv)?;
             (fp.clone(), s.peer.clone(), s.by_ip.clone())
         };
-        let row = self.deps.store.get_ls_peer(&fp).ok().flatten();
+        // 读不到对端记录时不发送：否则会跳过下面“已信任对端必须来自记录的地址”的绑定，
+        // 把文件发给任何伪造了该指纹通告的地址。
+        let row = self.load_peer_row(&fp).ok()?;
         match row {
             Some(r) if r.trusted => {
                 let addr: IpAddr = r.last_addr.as_deref()?.parse().ok()?;
@@ -505,20 +526,16 @@ impl BridgeInner {
         if fp == self.own_fingerprint || !is_lan(peer.ip) {
             return (Verdict::Reject, Some(fp));
         }
-        let row = self.deps.store.get_ls_peer(&fp).ok().flatten();
-        match row {
-            Some(r) if r.blocked => (Verdict::Reject, Some(fp)),
-            Some(r)
-                if r.trusted
-                    && r.last_addr
-                        .as_deref()
-                        .and_then(|a| a.parse::<IpAddr>().ok())
-                        == Some(peer.ip) =>
-            {
-                (Verdict::Auto, Some(fp))
-            }
-            _ => (Verdict::Ask, Some(fp)),
-        }
+        let row = self.load_peer_row(&fp);
+        (verdict_for(row, peer.ip), Some(fp))
+    }
+
+    /// 读对端记录。存储出错时记一条告警并返回 Err，调用方按“拒绝/不发送”处理（fail-closed）：
+    /// 读不到屏蔽或信任记录时，不能当成“没有记录”而放行，也不能绕过来源 IP 绑定。
+    fn load_peer_row(&self, fp: &str) -> Result<Option<LsPeerRow>, ()> {
+        self.deps.store.get_ls_peer(fp).map_err(|e| {
+            tracing::warn!(error = %e, "failed to read localsend peer row");
+        })
     }
 
     /// 由发现信息构造对端行（不落库）。已信任对端的别名、型号与地址只在用户确认
@@ -1166,6 +1183,63 @@ pub(crate) fn is_localsend_conv(store: &Store, conv: &ConvId) -> bool {
 mod tests {
     use super::*;
     use crate::keystore::FileKeyStore;
+
+    fn peer_row(trusted: bool, blocked: bool, last_addr: Option<&str>) -> LsPeerRow {
+        LsPeerRow {
+            fingerprint: "ab".repeat(32),
+            pseudo_device: pseudo_device_id(&"ab".repeat(32)),
+            alias: "p".into(),
+            device_model: None,
+            device_type: None,
+            last_addr: last_addr.map(str::to_string),
+            protocol: "https".into(),
+            port: 53317,
+            last_seen: 0,
+            trusted,
+            blocked,
+        }
+    }
+
+    #[test]
+    fn verdict_rejects_when_the_peer_record_cannot_be_read() {
+        // 读不到记录（存储出错）时必须拒绝：不能当成“没有记录”去询问用户，
+        // 更不能因为读不到屏蔽标记而放行一个已被屏蔽的对端。
+        let ip: IpAddr = "192.168.1.9".parse().unwrap();
+        assert_eq!(verdict_for(Err(()), ip), Verdict::Reject);
+    }
+
+    #[test]
+    fn verdict_follows_the_stored_record_when_it_can_be_read() {
+        let ip: IpAddr = "192.168.1.9".parse().unwrap();
+        let other: IpAddr = "192.168.1.77".parse().unwrap();
+        // 陌生对端 → 询问。
+        assert_eq!(verdict_for(Ok(None), ip), Verdict::Ask);
+        // 已屏蔽 → 拒绝（即使同时标着已信任）。
+        assert_eq!(
+            verdict_for(Ok(Some(peer_row(true, true, Some("192.168.1.9")))), ip),
+            Verdict::Reject
+        );
+        // 已信任且来源 IP 与记录一致 → 自动接受。
+        assert_eq!(
+            verdict_for(Ok(Some(peer_row(true, false, Some("192.168.1.9")))), ip),
+            Verdict::Auto
+        );
+        // 已信任但来源 IP 变了（可能是伪造的指纹通告）→ 询问，不自动接受。
+        assert_eq!(
+            verdict_for(Ok(Some(peer_row(true, false, Some("192.168.1.9")))), other),
+            Verdict::Ask
+        );
+        // 已信任但没有记录过地址 → 询问。
+        assert_eq!(
+            verdict_for(Ok(Some(peer_row(true, false, None))), ip),
+            Verdict::Ask
+        );
+        // 未信任 → 询问。
+        assert_eq!(
+            verdict_for(Ok(Some(peer_row(false, false, Some("192.168.1.9")))), ip),
+            Verdict::Ask
+        );
+    }
 
     #[test]
     fn fingerprints_are_lowercased_and_validated() {
